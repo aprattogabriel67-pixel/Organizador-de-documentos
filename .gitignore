@@ -1,0 +1,16 @@
+# Documentos pessoais and their local metadata
+metadata.json
+*.jpg
+*.jpeg
+*.png
+*.gif
+*.webp
+*.pdf
+
+# Python-generated files
+__pycache__/
+*.py[cod]
+
+# Local environments
+.venv/
+venv/
