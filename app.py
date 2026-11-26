@@ -1,12 +1,16 @@
 import json
+import io
 import mimetypes
 import re
-from datetime import date
+import zipfile
+from datetime import date, datetime
+from decimal import Decimal, InvalidOperation
 from email import policy
 from email.parser import BytesParser
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, quote, unquote, urlparse
+from xml.sax.saxutils import escape
 
 
 ROOT = Path(__file__).resolve().parent
@@ -77,7 +81,9 @@ HTML = r"""<!doctype html>
     .summary { margin-left: auto; color: #587067; font-size: .9rem; }
     .upload-form { display: flex; flex-wrap: wrap; align-items: end; gap: 14px; }
     .upload-form input[type="file"] { max-width: 100%; }
+    .export-link { margin-left: auto; }
     .folder { margin-top: 8px; color: #587067; font-size: .8rem; }
+    .price { margin: 8px 0 0; color: #4b6259; font-size: .9rem; }
     .pdf-preview {
       display: grid; width: 100%; height: 210px; place-content: center;
       gap: 8px; background: #edf2ee; color: #24543f; text-align: center;
@@ -138,6 +144,9 @@ HTML = r"""<!doctype html>
         <label>Data de vencimento
           <input id="upload-date" name="due_date" type="date">
         </label>
+        <label>Preço (R$)
+          <input id="upload-price" name="price" type="number" min="0" step="0.01" placeholder="0,00">
+        </label>
         <button type="submit">Adicionar documento</button>
         <p id="upload-message" role="status" aria-live="polite"></p>
       </form>
@@ -153,6 +162,7 @@ HTML = r"""<!doctype html>
           <option value="type">Tipo de documento</option>
         </select>
       </label>
+      <a class="button export-link" href="/api/documentos/exportar.xlsx">Exportar Excel</a>
       <span class="summary" id="summary"></span>
     </section>
     <section id="documents" aria-live="polite"></section>
@@ -166,6 +176,9 @@ HTML = r"""<!doctype html>
       </label>
       <label>Data de vencimento
         <input id="edit-date" type="date">
+      </label>
+      <label>Preço (R$)
+        <input id="edit-price" type="number" min="0" step="0.01" placeholder="Não informado">
       </label>
       <p id="message" role="alert"></p>
       <div class="dialog-actions">
@@ -193,6 +206,11 @@ HTML = r"""<!doctype html>
       if (!value) return "Não informado";
       return new Intl.DateTimeFormat("pt-BR", { timeZone: "UTC" })
         .format(new Date(value + "T00:00:00Z"));
+    }
+    function formatPrice(value) {
+      if (value === null || value === undefined || value === "") return "Não informado";
+      return new Intl.NumberFormat("pt-BR", { style: "currency", currency: "BRL" })
+        .format(Number(value));
     }
     function safeText(value) {
       const span = document.createElement("span");
@@ -234,6 +252,7 @@ HTML = r"""<!doctype html>
               <h2>${safeText(item.name)}</h2><span class="tag">${safeText(item.type)}</span>
             </div>
             <p class="due ${dueClass}">Vencimento: <strong>${formatDate(item.due_date)}</strong></p>
+            <p class="price">Preço: <strong>${formatPrice(item.price)}</strong></p>
             <p class="folder">Pasta: ${safeText(item.folder)}</p>
             <div class="actions">
               <a class="button" href="${fileUrl(item.path)}" target="_blank" rel="noopener">Abrir</a>
@@ -256,6 +275,7 @@ HTML = r"""<!doctype html>
       document.querySelector("#edit-name").value = item.path;
       document.querySelector("#edit-type").value = item.type;
       document.querySelector("#edit-date").value = item.due_date || "";
+      document.querySelector("#edit-price").value = item.price || "";
       document.querySelector("#message").textContent = "";
       dialog.showModal();
     }
@@ -282,7 +302,8 @@ HTML = r"""<!doctype html>
         body: JSON.stringify({
           path,
           type: document.querySelector("#edit-type").value,
-          due_date: document.querySelector("#edit-date").value
+          due_date: document.querySelector("#edit-date").value,
+          price: document.querySelector("#edit-price").value
         })
       });
       if (!response.ok) {
@@ -411,6 +432,21 @@ def organize_existing_documents():
         save_metadata(metadata)
 
 
+def parse_price(value):
+    if value in ("", None):
+        return ""
+    try:
+        amount = Decimal(str(value).replace(",", "."))
+    except (InvalidOperation, ValueError) as error:
+        raise ValueError("Informe um preço válido.") from error
+    if not amount.is_finite() or amount < 0:
+        raise ValueError("O preço deve ser um valor positivo.")
+    rounded = amount.quantize(Decimal("0.01"))
+    if rounded != amount:
+        raise ValueError("O preço deve ter no máximo duas casas decimais.")
+    return format(rounded, ".2f")
+
+
 def list_documents():
     metadata = load_metadata()
     result = []
@@ -433,9 +469,122 @@ def list_documents():
                 "folder": folder_name,
                 "type": doc_type,
                 "due_date": details.get("due_date", ""),
+                "price": details.get("price", ""),
                 "is_image": path.suffix.lower() in IMAGE_EXTENSIONS,
             })
     return sorted(result, key=lambda item: (item["due_date"] or "9999-12-31", item["name"].casefold()))
+
+
+def excel_cell(reference, value, style=None):
+    style_attribute = f' s="{style}"' if style is not None else ""
+    if value is None or value == "":
+        return f'<c r="{reference}"{style_attribute}/>'
+    if isinstance(value, (int, float, Decimal)):
+        return f'<c r="{reference}"{style_attribute}><v>{value}</v></c>'
+    return (
+        f'<c r="{reference}" t="inlineStr"{style_attribute}>'
+        f'<is><t xml:space="preserve">{escape(str(value))}</t></is></c>'
+    )
+
+
+def create_documents_workbook(documents):
+    rows = [
+        ("Documento", "Categoria", "Preço (R$)", "Vencimento"),
+        *[
+            (
+                item["name"],
+                item["type"],
+                Decimal(item["price"]) if item["price"] else None,
+                (date.fromisoformat(item["due_date"]) - date(1899, 12, 30)).days
+                if item["due_date"] else None,
+            )
+            for item in documents
+        ],
+    ]
+    columns = ("A", "B", "C", "D")
+    row_xml = []
+    for row_number, values in enumerate(rows, start=1):
+        cells = []
+        for column, value in zip(columns, values):
+            style = 1 if row_number == 1 else (2 if column == "C" else 3 if column == "D" else None)
+            cells.append(excel_cell(f"{column}{row_number}", value, style))
+        row_xml.append(f'<row r="{row_number}">{"".join(cells)}</row>')
+    last_row = len(rows)
+    worksheet = (
+        '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+        '<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" '
+        'xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">'
+        f'<dimension ref="A1:D{last_row}"/>'
+        '<sheetViews><sheetView workbookViewId="0"><pane ySplit="1" topLeftCell="A2" '
+        'activePane="bottomLeft" state="frozen"/></sheetView></sheetViews>'
+        '<cols><col min="1" max="1" width="38" customWidth="1"/>'
+        '<col min="2" max="2" width="28" customWidth="1"/>'
+        '<col min="3" max="3" width="17" customWidth="1"/>'
+        '<col min="4" max="4" width="18" customWidth="1"/></cols>'
+        f'<sheetData>{"".join(row_xml)}</sheetData>'
+        f'<autoFilter ref="A1:D{last_row}"/>'
+        '</worksheet>'
+    )
+    styles = (
+        '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+        '<styleSheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">'
+        '<numFmts count="2"><numFmt numFmtId="164" formatCode="&quot;R$&quot; #,##0.00"/>'
+        '<numFmt numFmtId="165" formatCode="dd/mm/yyyy"/></numFmts>'
+        '<fonts count="2"><font><sz val="11"/><name val="Calibri"/></font>'
+        '<font><b/><color rgb="FFFFFFFF"/><sz val="11"/><name val="Calibri"/></font></fonts>'
+        '<fills count="3"><fill><patternFill patternType="none"/></fill>'
+        '<fill><patternFill patternType="gray125"/></fill>'
+        '<fill><patternFill patternType="solid"><fgColor rgb="FF17684D"/>'
+        '<bgColor indexed="64"/></patternFill></fill></fills>'
+        '<borders count="2"><border><left/><right/><top/><bottom/><diagonal/></border>'
+        '<border><left/><right/><top/><bottom style="thin"><color rgb="FFD9E8DD"/>'
+        '</bottom><diagonal/></border></borders>'
+        '<cellStyleXfs count="1"><xf numFmtId="0" fontId="0" fillId="0" borderId="0"/></cellStyleXfs>'
+        '<cellXfs count="4"><xf numFmtId="0" fontId="0" fillId="0" borderId="0" xfId="0"/>'
+        '<xf numFmtId="0" fontId="1" fillId="2" borderId="1" xfId="0" applyFont="1" applyFill="1" applyBorder="1"/>'
+        '<xf numFmtId="164" fontId="0" fillId="0" borderId="0" xfId="0" applyNumberFormat="1"/>'
+        '<xf numFmtId="165" fontId="0" fillId="0" borderId="0" xfId="0" applyNumberFormat="1"/>'
+        '</cellXfs><cellStyles count="1"><cellStyle name="Normal" xfId="0" builtinId="0"/>'
+        '</cellStyles></styleSheet>'
+    )
+    content_types = (
+        '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+        '<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">'
+        '<Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>'
+        '<Default Extension="xml" ContentType="application/xml"/>'
+        '<Override PartName="/xl/workbook.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"/>'
+        '<Override PartName="/xl/worksheets/sheet1.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/>'
+        '<Override PartName="/xl/styles.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.styles+xml"/>'
+        '</Types>'
+    )
+    workbook = (
+        '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+        '<workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" '
+        'xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">'
+        '<sheets><sheet name="Documentos" sheetId="1" r:id="rId1"/></sheets></workbook>'
+    )
+    root_relationships = (
+        '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+        '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">'
+        '<Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="xl/workbook.xml"/>'
+        '</Relationships>'
+    )
+    workbook_relationships = (
+        '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+        '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">'
+        '<Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet1.xml"/>'
+        '<Relationship Id="rId2" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/styles" Target="styles.xml"/>'
+        '</Relationships>'
+    )
+    workbook_bytes = io.BytesIO()
+    with zipfile.ZipFile(workbook_bytes, "w", zipfile.ZIP_DEFLATED) as workbook_file:
+        workbook_file.writestr("[Content_Types].xml", content_types)
+        workbook_file.writestr("_rels/.rels", root_relationships)
+        workbook_file.writestr("xl/workbook.xml", workbook)
+        workbook_file.writestr("xl/_rels/workbook.xml.rels", workbook_relationships)
+        workbook_file.writestr("xl/styles.xml", styles)
+        workbook_file.writestr("xl/worksheets/sheet1.xml", worksheet)
+    return workbook_bytes.getvalue()
 
 
 class OrganizerHandler(BaseHTTPRequestHandler):
@@ -453,6 +602,15 @@ class OrganizerHandler(BaseHTTPRequestHandler):
         parsed = urlparse(self.path)
         if parsed.path == "/":
             self.send_bytes(200, HTML.encode("utf-8"), "text/html; charset=utf-8")
+        elif parsed.path == "/api/documentos/exportar.xlsx":
+            documents = list_documents()
+            content = create_documents_workbook(documents)
+            self.send_bytes(
+                200,
+                content,
+                "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                'attachment; filename="documentos.xlsx"',
+            )
         elif parsed.path == "/api/documentos":
             content = json.dumps(list_documents(), ensure_ascii=False).encode("utf-8")
             self.send_bytes(200, content, "application/json; charset=utf-8")
@@ -487,6 +645,7 @@ class OrganizerHandler(BaseHTTPRequestHandler):
                 raise ValueError("Documento ou tipo inválido.")
             if due_date:
                 date.fromisoformat(due_date)
+            price = parse_price(data.get("price", ""))
             source = resolve_document_path(old_path)
             target_folder = ROOT / folder_for_type(doc_type)
             destination = (
@@ -498,7 +657,7 @@ class OrganizerHandler(BaseHTTPRequestHandler):
             new_key = relative_path(destination)
             metadata = load_metadata()
             metadata.pop(old_key, None)
-            metadata[new_key] = {"type": doc_type, "due_date": due_date}
+            metadata[new_key] = {"type": doc_type, "due_date": due_date, "price": price}
             moved = source != destination
             if moved:
                 source.rename(destination)
@@ -539,10 +698,11 @@ class OrganizerHandler(BaseHTTPRequestHandler):
                 field_name = part.get_param("name", header="content-disposition")
                 if field_name == "file":
                     uploaded_file = part
-                elif field_name in {"type", "due_date"}:
+                elif field_name in {"type", "due_date", "price"}:
                     fields[field_name] = part.get_content().strip()
             doc_type = fields.get("type")
             due_date = fields.get("due_date", "")
+            price = parse_price(fields.get("price", ""))
             if doc_type not in DOCUMENT_TYPES:
                 raise ValueError("Selecione um tipo de documento válido.")
             if due_date:
@@ -563,7 +723,11 @@ class OrganizerHandler(BaseHTTPRequestHandler):
             destination = unique_destination(folder, safe_name)
             destination.write_bytes(content)
             metadata = load_metadata()
-            metadata[relative_path(destination)] = {"type": doc_type, "due_date": due_date}
+            metadata[relative_path(destination)] = {
+                "type": doc_type,
+                "due_date": due_date,
+                "price": price,
+            }
             try:
                 save_metadata(metadata)
             except OSError:
