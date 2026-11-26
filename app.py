@@ -1,6 +1,7 @@
 import json
 import io
 import mimetypes
+import os
 import re
 import zipfile
 from datetime import date, datetime
@@ -13,8 +14,9 @@ from urllib.parse import parse_qs, quote, unquote, urlparse
 from xml.sax.saxutils import escape
 
 
-ROOT = Path(__file__).resolve().parent
-METADATA_FILE = ROOT / "metadata.json"
+APP_DIR = Path(__file__).resolve().parent
+DATA_DIR = Path(os.environ.get("ORGANIZER_DATA_DIR", APP_DIR)).expanduser().resolve()
+METADATA_FILE = DATA_DIR / "metadata.json"
 IMAGE_EXTENSIONS = {".jpg", ".jpeg", ".png", ".gif", ".webp"}
 ALLOWED_EXTENSIONS = IMAGE_EXTENSIONS | {".pdf"}
 MAX_UPLOAD_SIZE = 20 * 1024 * 1024
@@ -374,7 +376,7 @@ def folder_for_type(doc_type):
 
 
 def relative_path(path):
-    return path.relative_to(ROOT).as_posix()
+    return path.relative_to(DATA_DIR).as_posix()
 
 
 def unique_destination(folder, filename):
@@ -396,9 +398,9 @@ def resolve_document_path(value):
     parts = value.split("/")
     if any(part in {"", ".", ".."} for part in parts):
         raise ValueError("Caminho de documento inválido.")
-    path = ROOT.joinpath(*parts).resolve()
+    path = DATA_DIR.joinpath(*parts).resolve()
     try:
-        path.relative_to(ROOT.resolve())
+        path.relative_to(DATA_DIR)
     except ValueError as error:
         raise ValueError("Caminho de documento inválido.") from error
     if path.suffix.lower() not in ALLOWED_EXTENSIONS or not path.is_file():
@@ -407,11 +409,12 @@ def resolve_document_path(value):
 
 
 def organize_existing_documents():
+    DATA_DIR.mkdir(parents=True, exist_ok=True)
     metadata = load_metadata()
     changed = False
     for folder_name in FOLDER_BY_TYPE.values():
-        (ROOT / folder_name).mkdir(exist_ok=True)
-    for path in ROOT.iterdir():
+        (DATA_DIR / folder_name).mkdir(exist_ok=True)
+    for path in DATA_DIR.iterdir():
         if not path.is_file() or path.suffix.lower() not in ALLOWED_EXTENSIONS:
             continue
         details = metadata.get(path.name, DEFAULT_METADATA.get(path.name, {}))
@@ -420,7 +423,7 @@ def organize_existing_documents():
         doc_type = details.get("type", "Outro")
         if doc_type not in DOCUMENT_TYPES:
             doc_type = "Outro"
-        destination = unique_destination(ROOT / folder_for_type(doc_type), path.name)
+        destination = unique_destination(DATA_DIR / folder_for_type(doc_type), path.name)
         path.rename(destination)
         metadata.pop(path.name, None)
         metadata[relative_path(destination)] = {
@@ -451,7 +454,7 @@ def list_documents():
     metadata = load_metadata()
     result = []
     for folder_name in FOLDER_BY_TYPE.values():
-        folder = ROOT / folder_name
+        folder = DATA_DIR / folder_name
         for path in folder.iterdir():
             if not path.is_file() or path.suffix.lower() not in ALLOWED_EXTENSIONS:
                 continue
@@ -647,7 +650,7 @@ class OrganizerHandler(BaseHTTPRequestHandler):
                 date.fromisoformat(due_date)
             price = parse_price(data.get("price", ""))
             source = resolve_document_path(old_path)
-            target_folder = ROOT / folder_for_type(doc_type)
+            target_folder = DATA_DIR / folder_for_type(doc_type)
             destination = (
                 source
                 if source.parent == target_folder
@@ -719,7 +722,7 @@ class OrganizerHandler(BaseHTTPRequestHandler):
             suffix = Path(safe_name).suffix.lower()
             if suffix not in ALLOWED_EXTENSIONS:
                 raise ValueError("Formato não permitido. Envie uma imagem ou arquivo PDF.")
-            folder = ROOT / folder_for_type(doc_type)
+            folder = DATA_DIR / folder_for_type(doc_type)
             destination = unique_destination(folder, safe_name)
             destination.write_bytes(content)
             metadata = load_metadata()
@@ -750,10 +753,11 @@ class OrganizerHandler(BaseHTTPRequestHandler):
 
 
 if __name__ == "__main__":
-    address = ("127.0.0.1", 8000)
+    host = os.environ.get("HOST", "0.0.0.0")
+    port = int(os.environ.get("PORT", "8000"))
     organize_existing_documents()
-    print(f"Organizador disponível em http://{address[0]}:{address[1]}")
+    print(f"Organizador iniciado em {host}:{port}")
     try:
-        ThreadingHTTPServer(address, OrganizerHandler).serve_forever()
+        ThreadingHTTPServer((host, port), OrganizerHandler).serve_forever()
     except KeyboardInterrupt:
         print("\nServidor encerrado.")

@@ -15,4 +15,16 @@ Aplicação local em Python, com interface em HTML e CSS, para visualizar imagen
 
 Na primeira inicialização, os documentos de imagem e PDF que estiverem ao lado do `app.py` são organizados automaticamente em pastas pelo tipo. Por exemplo, documentos de energia vão para `Contas de luz`. Novos arquivos podem ser enviados pelo formulário; imagens e PDFs de até 20 MB são aceitos.
 
-As pastas disponíveis são `Contas de água`, `Contas de luz`, `MEI e DAS`, `Notas fiscais` e `Outros`. Use **Editar** para corrigir o tipo, o preço ou a data; o arquivo será movido para a pasta correspondente. O botão **Exportar Excel** baixa uma planilha `.xlsx` com documento, categoria, preço e vencimento; preços não informados ficam em branco. Datas e preços são mantidos localmente em `metadata.json`; os documentos e esses metadados pessoais não são incluídos no repositório Git.
+As pastas disponíveis são `Contas de água`, `Contas de luz`, `MEI e DAS`, `Notas fiscais` e `Outros`. Use **Editar** para corrigir o tipo, o preço ou a data; o arquivo será movido para a pasta correspondente. O botão **Exportar Excel** baixa uma planilha `.xlsx` com documento, categoria, preço e vencimento; preços não informados ficam em branco. Datas e preços são mantidos em `metadata.json`; documentos e metadados pessoais não devem ser publicados no Git.
+
+## Publicar no Render
+
+Crie um serviço **Web Service** apontando para este repositório e configure:
+
+- **Runtime:** Python 3
+- **Build Command:** `pip install -r requirements.txt`
+- **Start Command:** `python app.py`
+
+O servidor escuta em `0.0.0.0` e usa a porta da variável `PORT` fornecida pelo Render. O `requirements.txt` existe para o comando de build; o aplicativo usa apenas a biblioteca padrão do Python e não precisa instalar pacotes externos.
+
+O sistema de arquivos de um serviço Render pode ser temporário. Para preservar arquivos enviados e `metadata.json` entre reinicializações e novos deploys, adicione um **Persistent Disk** com ponto de montagem `/var/data` e configure a variável de ambiente `ORGANIZER_DATA_DIR=/var/data`. Sem esse disco, arquivos gravados pelo aplicativo podem ser perdidos ao reiniciar ou publicar uma nova versão.
